@@ -15,6 +15,7 @@ from gymnasium import spaces
 import numpy as np
 
 from caldera_env import (
+    ACTION_NAMES,
     BaseCalderaEnv,
     DIRECTION_STEPS,
     MOVEMENT_ACTIONS,
@@ -26,6 +27,20 @@ from caldera_env import (
     validate_bounds,
 )
 from utils import generate_path
+
+
+# 2 small helper defs
+# we use them by the reward functions only
+def _action_name(action) -> str:
+    """return the canonical action name for an action given as a name or an index"""
+    if isinstance(action, (int, np.integer)) and not isinstance(action, bool):
+        return ACTION_NAMES[int(action)]
+    return str(action).upper()
+
+
+def _as_float(value) -> float:
+    """convert a python/numpy scalar or a 0-d/size-1 array to a python float"""
+    return float(np.asarray(value, dtype=np.float64).item())
 
 
 def stochastic_effet_none(env, action):
@@ -59,8 +74,21 @@ def stochastic_effet_wrong_turn(env, action, success_probability=0.8):
     Returns:
         str: The effective action after stochastic transition effects.
     """
-    #TODO Task 2
-    effective_action = ...
+    # SAMPLE and NO_OP are not affected by the currents
+    # return them unchanged (and do not consume a random number for them)
+    if action not in MOVEMENT_ACTIONS:
+        return action
+
+    # one bernoulli(success_probability) draw from numpy's global generator
+    # (the notebook seeds it with np.random.seed)
+    # U ~ uniform[0, 1), so:
+    #   P(U < p) = p -> intended move
+    #   P(U >= p) = 1 - p -> right turn (N->E, E->S, S->W, W->N)
+    # p = 1.0 therefore always succeeds and p = 0.0 always turns
+    if np.random.random() < success_probability:
+        effective_action = action
+    else:
+        effective_action = env.WRONG_TURN_ACTION[action]
 
     return effective_action
 
@@ -82,8 +110,15 @@ def reward_function_explore(action, obs) -> float:
     Returns:
         float: Scalar reward for the step.
     """
-    #TODO Task 1
-    reward = ...
+    if _action_name(action) != SAMPLE:
+        # Movement and NO_OP - small penalty that stands for the energy cost
+        reward = -0.1
+    elif int(obs["sampled_before"]) == 1:
+        # resampling a cell wastes energy and gives no new information
+        reward = -0.5
+    else:
+        # a new cell was sampled
+        reward = 1.0
 
     return reward
 
@@ -110,10 +145,17 @@ def reward_function_gap_to_max(action, obs) -> float:
     Returns:
         float: Scalar reward for the step.
     """
-    #TODO Task 1
-    reward = ...
+    if _action_name(action) != SAMPLE:
+        reward = -0.1
+    elif int(obs["sampled_before"]) == 1:
+        reward = -0.5
+    else:
+        # the running maximum already includes the new sample, so max_value_observed >= value and the reward is <= 0
+        # it's 0 when the new sample is the new running maximum, and more negative the further the sample lies below the best value seen so far
+        # (value - max) equals -(max - value) but returns +0.0 instead of -0.0 when the two are equal
+        reward = _as_float(obs["value"]) - _as_float(obs["max_value_observed"])
 
-    return reward
+    return float(reward)
 
 
 class CalderaEnv(BaseCalderaEnv):
@@ -145,8 +187,23 @@ class CalderaEnv(BaseCalderaEnv):
                   running minimum of the values sampled so far in this
                   episode. ``inf`` until at least one sample has been taken.
         """
-        #TODO Task 1
-        observation_space = ...
+        # scalar real-valued fields may legitimately hold +/-inf (the default value and the extrema before the first sample), so their bounds are unbounded on both sides
+        def scalar_box():
+            return spaces.Box(low=-np.inf, high=np.inf, shape=(), dtype=np.float64)
+
+        observation_space = {
+            "position": spaces.Box(
+                low=np.zeros(2, dtype=np.int64),
+                high=np.asarray(self.max_position, dtype=np.int64),
+                shape=(2,),
+                dtype=np.int64,
+            ),
+            "energy": spaces.Discrete(int(self.initial_energy) + 1),
+            "sampled_before": spaces.Discrete(2),
+            "value": scalar_box(),
+            "max_value_observed": scalar_box(),
+            "min_value_observed": scalar_box(),
+        }
 
         return spaces.Dict(observation_space)
 
@@ -175,8 +232,25 @@ class CalderaEnv(BaseCalderaEnv):
             their meaning). The observation must be contained in
             ``self.observation_space``.
         """
-        #TODO Task 1
-        observation = ...
+        if isinstance(action_result, tuple) and len(action_result) == 2:
+            # the observation follows a SAMPLE action
+            # it report whether the cell had been sampled before this action, and the sampled value
+            sampled_before, value = action_result
+        else:
+            # any other step (reset, move, NO_OP, insufficient energy)
+            # the flag describes the cell under the agent
+            # no value was measured
+            sampled_before = self.was_sampled_before(self.position)
+            value = self.get_default_value()
+
+        observation = {
+            "position": np.array(self.position, dtype=np.int64),  # a copy
+            "energy": int(self.energy),
+            "sampled_before": int(bool(sampled_before)),
+            "value": np.array(value, dtype=np.float64),
+            "max_value_observed": np.array(self.get_max_value_observed(), dtype=np.float64),
+            "min_value_observed": np.array(self.get_min_value_observed(), dtype=np.float64),
+        }
 
         return observation
 
@@ -199,9 +273,19 @@ class CalderaEnv(BaseCalderaEnv):
                   previously in this episode, else ``0``.
                 - ``sampled_value`` is the value of the sampling cell.
         """
-        #TODO Task 1
-        sampled_before = ...
-        sampled_value = ...
+        cell_key = self._position_to_sampling_cell(self.position)
+
+        if cell_key in self.sampled_cells:
+            # repeated sample
+            # return the recorded value, change nothing
+            sampled_before = 1
+            sampled_value = float(self.sampled_cells[cell_key])
+        else:
+            # new sample
+            # measure the depth at the cell's bottom-left corner and record it, so the running extrema include it from now on
+            sampled_before = 0
+            sampled_value = float(self._get_value(self._sampling_cell_corner(cell_key)))
+            self.sampled_cells[cell_key] = sampled_value
 
         return sampled_before, sampled_value
 
@@ -223,9 +307,19 @@ class CalderaEnv(BaseCalderaEnv):
                 - ``collision_occurred`` is ``True`` iff movement was interrupted
                   by obstacle or boundary collision.
         """
-        #TODO Task 1
-        position = ...
-        collision_occurred = ...
+        destination = self._get_proposed_destination(action, self.position)
+        # unit steps from the current position (excluded) to the destination (included), for example (5,5) -> (8,5) gives [(6,5), (7,5), (8,5)]
+        path = generate_path(self.position, destination)
+
+        position = np.array(self.position, dtype=np.int64)  # copy; may not move
+        collision_occurred = False
+        for cell in path:
+            # _is_occupied is True for out-of-map cells and for cells covered by
+            # another vehicle; the agent stops on the last free cell before it.
+            if self._is_occupied(cell, include_agent=False):
+                collision_occurred = True
+                break
+            position = np.array(cell, dtype=np.int64)
 
         return position, collision_occurred
 
@@ -322,8 +416,10 @@ class POCalderaEnv(CalderaEnv):
             spaces.Dict: Observation space from ``CalderaEnv`` plus
             ``surrounding_obstacles`` as ``MultiBinary(8)``.
         """
-        #TODO Task 3
-        observation_space = ...
+        observation_space = super()._get_observation_space()
+        observation_space.spaces["surrounding_obstacles"] = spaces.MultiBinary(
+            len(DIRECTION_STEPS)
+        )
 
         return observation_space
 
@@ -341,8 +437,10 @@ class POCalderaEnv(CalderaEnv):
             dict: Base observation fields plus ``surrounding_obstacles``
             (``np.ndarray`` of 8 booleans).
         """
-        #TODO Task 3
-        observation = ...
+        observation = super()._get_observation(action_result)
+        observation["surrounding_obstacles"] = self._get_surrounding_obstacles(
+            tuple(map(int, self.position))
+        )
 
         return observation
 
@@ -369,7 +467,26 @@ class POCalderaEnv(CalderaEnv):
         Raises:
             ValueError: If ``position`` is outside map bounds.
         """
-        #TODO Task 3
-        occupied_directions = ...
+        if not validate_bounds(position, self.max_position):
+            raise ValueError(
+                f"position must be between (0, 0) and {tuple(self.max_position)}"
+            )
+
+        x_pos, y_pos = map(int, position)
+        occupied_directions = np.zeros(len(DIRECTION_STEPS), dtype=bool)
+
+        # directions follow the order of DIRECTION_STEPS:
+        # N, NE, E, SE, S, SW, W, NW
+        for index, (step_x, step_y) in enumerate(DIRECTION_STEPS.values()):
+            # distance is counted in steps along the ray, so the k-th cell on a diagonal ray, (x+k, y+k), is at distance k (for example (5,5) -> (10,10) is distance 5), matching the given example
+            for distance in range(1, int(self.observability_distance) + 1):
+                cell = (x_pos + distance * step_x, y_pos + distance * step_y)
+                # the sensor perceives other vehicles
+                # the map edge is not an obstacle (the code distinguishes "obstacle or boundary" collisions, and the agent already knows the map size from its position bounds), so the ray simply ends there
+                if not validate_bounds(cell, self.max_position):
+                    break
+                if self._is_occupied(cell, include_agent=False):
+                    occupied_directions[index] = True
+                    break  # the first obstacle in this direction is enough
 
         return occupied_directions
